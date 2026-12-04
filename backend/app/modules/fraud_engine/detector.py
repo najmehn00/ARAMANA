@@ -1,7 +1,7 @@
 import uuid
 from collections import Counter, defaultdict
 from datetime import timedelta
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import networkx as nx
 import numpy as np
@@ -13,6 +13,7 @@ from app.core.config import fraud_config
 from app.models.models import (
     AccessEvent,
     AnomalyAlert,
+    ProfessionalProfile,
     ReferralRecord,
     SessionRecord,
     SupervisionReview,
@@ -41,11 +42,52 @@ def _alert_exists(db: Session, category: str, primary_user_id: int) -> bool:
     return False
 
 
+# ==============================================================================
+# SCENARIO 1: SWEEP-LINE INTERVAL OVERLAP DETECTION (NESTED & NON-ADJACENT)
+# ==============================================================================
+
+def find_overlapping_session_pairs(sessions: List[SessionRecord]) -> List[Dict]:
+    """
+    Sweep-line interval overlap detector.
+    Identifies ALL overlapping pairs (including nested and non-adjacent intervals)
+    for a single therapist's non-cancelled sessions.
+    """
+    if len(sessions) < 2:
+        return []
+
+    sorted_sessions = sorted(
+        sessions,
+        key=lambda s: (s.scheduled_start, s.scheduled_end, s.id or 0),
+    )
+
+    active_sessions: List[SessionRecord] = []
+    overlaps: List[Dict] = []
+
+    for current in sorted_sessions:
+        active_sessions = [
+            s for s in active_sessions if s.scheduled_end > current.scheduled_start
+        ]
+
+        for active in active_sessions:
+            overlap_start = max(active.scheduled_start, current.scheduled_start)
+            overlap_end = min(active.scheduled_end, current.scheduled_end)
+            overlap_mins = int((overlap_end - overlap_start).total_seconds() // 60)
+
+            if overlap_mins > 0:
+                overlaps.append({
+                    "session_a_id": active.id,
+                    "session_b_id": current.id,
+                    "session_a_window": f"{active.scheduled_start.isoformat()} -> {active.scheduled_end.isoformat()}",
+                    "session_b_window": f"{current.scheduled_start.isoformat()} -> {current.scheduled_end.isoformat()}",
+                    "overlap_minutes": overlap_mins,
+                })
+
+        active_sessions.append(current)
+
+    return overlaps
+
+
 def detect_overlapping_sessions(db: Session) -> List[AnomalyAlert]:
-    """
-    Scenario 1 (Rule-Based Temporal Interval Overlap):
-    Detects therapists with physically impossible overlapping session intervals.
-    """
     alerts = []
     sessions = db.query(SessionRecord).filter(SessionRecord.status != "cancelled").all()
     by_therapist: Dict[int, List[SessionRecord]] = defaultdict(list)
@@ -53,21 +95,10 @@ def detect_overlapping_sessions(db: Session) -> List[AnomalyAlert]:
         by_therapist[s.therapist_id].append(s)
 
     for therapist_id, items in by_therapist.items():
-        items.sort(key=lambda x: x.scheduled_start)
-        overlaps = []
-        for i in range(len(items) - 1):
-            curr, nxt = items[i], items[i + 1]
-            if curr.scheduled_end > nxt.scheduled_start:
-                overlap_mins = int((curr.scheduled_end - nxt.scheduled_start).total_seconds() // 60)
-                overlaps.append({
-                    "session_a_id": curr.id,
-                    "session_b_id": nxt.id,
-                    "session_a_window": f"{curr.scheduled_start.isoformat()} -> {curr.scheduled_end.isoformat()}",
-                    "session_b_window": f"{nxt.scheduled_start.isoformat()} -> {nxt.scheduled_end.isoformat()}",
-                    "overlap_minutes": overlap_mins,
-                })
+        overlaps = find_overlapping_session_pairs(items)
 
         if overlaps and not _alert_exists(db, "therapist_overlapping_sessions", therapist_id):
+            total_overlap_mins = sum(o["overlap_minutes"] for o in overlaps)
             risk_score = min(
                 98.0,
                 fraud_config.overlap_base_score + len(overlaps) * fraud_config.overlap_penalty_per_pair,
@@ -78,11 +109,15 @@ def detect_overlapping_sessions(db: Session) -> List[AnomalyAlert]:
                 anomaly_category="therapist_overlapping_sessions",
                 risk_score=risk_score,
                 risk_level=score_to_risk_level(risk_score),
-                detection_method="rule_based",
-                supporting_evidence={"overlap_count": len(overlaps), "overlapping_pairs": overlaps[:5]},
+                detection_method="rule_based_sweep_line",
+                supporting_evidence={
+                    "overlap_count": len(overlaps),
+                    "total_overlap_minutes": total_overlap_mins,
+                    "overlapping_pairs": overlaps[:10],
+                },
                 explanation=(
-                    f"Therapist #{therapist_id} has {len(overlaps)} overlapping session interval(s), "
-                    f"which is physically impossible for concurrent clinical delivery."
+                    f"Therapist #{therapist_id} has {len(overlaps)} overlapping session pair(s) "
+                    f"totaling {total_overlap_mins} minutes, which is physically impossible for concurrent clinical delivery."
                 ),
                 recommended_action="Audit affected session logs with Clinical Supervisor and verify client attendance records.",
                 investigation_status="open",
@@ -92,73 +127,212 @@ def detect_overlapping_sessions(db: Session) -> List[AnomalyAlert]:
     return alerts
 
 
+# ==============================================================================
+# SCENARIO 2: CONTEXT-AWARE ABNORMAL REFERRAL DETECTION
+# ==============================================================================
+
+def _build_therapist_context(db: Session) -> Dict[int, Dict]:
+    profiles = db.query(ProfessionalProfile).all()
+    sessions = db.query(SessionRecord).filter(SessionRecord.status != "cancelled").all()
+
+    session_counts = Counter(s.therapist_id for s in sessions)
+    spec_counts = Counter(
+        p.specialization for p in profiles if p.employment_status == "active"
+    )
+
+    context: Dict[int, Dict] = {}
+    for p in profiles:
+        spec = p.specialization or "General"
+        peers_in_spec = max(1, spec_counts.get(spec, 1))
+        context[p.user_id] = {
+            "specialization": spec,
+            "employment_status": p.employment_status,
+            "peers_in_same_specialty": peers_in_spec,
+            "expected_specialty_share": 1.0 / peers_in_spec,
+            "active_session_load": session_counts.get(p.user_id, 0),
+        }
+    return context
+
+
+def evaluate_counselor_referral_behavior(
+    counselor_id: int,
+    counselor_referrals: List[ReferralRecord],
+    all_non_policy_referrals: List[ReferralRecord],
+    therapist_context: Dict[int, Dict],
+    min_sample_size: int = 15,
+) -> Optional[Dict]:
+    non_policy = [r for r in counselor_referrals if not r.is_policy_assigned]
+    total = len(non_policy)
+    if total < min_sample_size:
+        return None
+
+    counts = Counter(r.therapist_id for r in non_policy)
+    shares = {tid: c / total for tid, c in counts.items()}
+    hhi = sum(s ** 2 for s in shares.values())
+    top_tid, top_count = counts.most_common(1)[0]
+    top_share = top_count / total
+
+    t_info = therapist_context.get(
+        top_tid,
+        {
+            "specialization": "General",
+            "employment_status": "active",
+            "peers_in_same_specialty": max(1, len(therapist_context)),
+            "expected_specialty_share": 1.0 / max(1, len(therapist_context)),
+            "active_session_load": 0,
+        },
+    )
+    peers_in_spec = t_info["peers_in_same_specialty"]
+
+    if peers_in_spec == 1:
+        return None
+
+    same_spec_tids = [
+        tid for tid, info in therapist_context.items()
+        if info["specialization"] == t_info["specialization"] and info["employment_status"] == "active"
+    ]
+    if same_spec_tids:
+        total_spec_load = sum(therapist_context[tid]["active_session_load"] + 1 for tid in same_spec_tids)
+        expected_share = (t_info["active_session_load"] + 1) / total_spec_load
+    else:
+        expected_share = t_info["expected_specialty_share"]
+
+    excess_ratio = top_share / max(expected_share, 0.05)
+
+    sorted_refs = sorted(non_policy, key=lambda r: r.created_at)
+    latest_ts = sorted_refs[-1].created_at
+    cutoff_ts = latest_ts - timedelta(days=30)
+
+    recent_refs = [r for r in sorted_refs if r.created_at >= cutoff_ts]
+    historical_refs = [r for r in sorted_refs if r.created_at < cutoff_ts]
+
+    recent_top_share = (
+        sum(1 for r in recent_refs if r.therapist_id == top_tid) / len(recent_refs)
+        if recent_refs else top_share
+    )
+    historical_top_share = (
+        sum(1 for r in historical_refs if r.therapist_id == top_tid) / len(historical_refs)
+        if len(historical_refs) >= 5 else expected_share
+    )
+    temporal_shift = recent_top_share - historical_top_share
+
+# 4. Peer Group Comparison (Compare against OTHER peer counselors so outlier doesn't skew baseline)
+    by_peer: Dict[int, List[int]] = defaultdict(list)
+    for r in all_non_policy_referrals:
+        if not r.is_policy_assigned and r.assistant_counselor_id != counselor_id:
+            by_peer[r.assistant_counselor_id].append(r.therapist_id)
+
+    peer_max_shares = []
+    for pid, tids in by_peer.items():
+        if len(tids) >= max(5, min_sample_size // 2):
+            p_top = Counter(tids).most_common(1)[0][1] / len(tids)
+            peer_max_shares.append(p_top)
+
+    if len(peer_max_shares) >= 1:
+        peer_mean = float(np.mean(peer_max_shares))
+        peer_std = float(np.std(peer_max_shares)) if len(peer_max_shares) >= 2 else 0.10
+        peer_z_score = (top_share - peer_mean) / max(peer_std, 0.08)
+    else:
+        peer_z_score = (top_share - expected_share) / 0.15
+
+    is_excessive_vs_specialty = excess_ratio >= 1.8 and top_share >= fraud_config.top_share_threshold
+    is_anomalous_vs_peers_or_time = (peer_z_score >= 1.5) or (temporal_shift >= 0.25)
+
+    if not (is_excessive_vs_specialty and is_anomalous_vs_peers_or_time and hhi >= fraud_config.hhi_threshold):
+        return None
+
+    raw_score = (
+        45.0
+        + min(20.0, (excess_ratio - 1.5) * 8.0)
+        + min(15.0, max(0.0, peer_z_score) * 5.0)
+        + min(15.0, max(0.0, temporal_shift) * 30.0)
+    )
+    risk_score = round(min(95.0, max(50.0, raw_score)), 1)
+
+    return {
+        "counselor_id": counselor_id,
+        "top_therapist_id": top_tid,
+        "risk_score": risk_score,
+        "evidence": {
+            "total_non_policy_referrals": total,
+            "unique_therapists_referred": len(counts),
+            "hhi_concentration_index": round(hhi, 3),
+            "top_therapist_id": top_tid,
+            "top_therapist_specialization": t_info["specialization"],
+            "peers_in_same_specialty": peers_in_spec,
+            "observed_top_share": round(top_share, 3),
+            "expected_capacity_share": round(expected_share, 3),
+            "excess_concentration_ratio": round(excess_ratio, 2),
+            "historical_baseline_share": round(historical_top_share, 3),
+            "recent_30d_share": round(recent_top_share, 3),
+            "temporal_shift_delta": round(temporal_shift, 3),
+            "peer_z_score": round(peer_z_score, 2),
+        },
+    }
+
+
 def detect_abnormal_referrals(db: Session) -> List[AnomalyAlert]:
-    """
-    Scenario 2 (Statistical HHI + NetworkX Graph Concentration):
-    Identifies assistant counselors concentrating non-policy referrals onto a narrow group
-    of therapists, while filtering out legitimate policy/specialty assignments.
-    """
     alerts = []
-    referrals = db.query(ReferralRecord).filter(ReferralRecord.is_policy_assigned == False).all()
-    if not referrals:
+    all_referrals = db.query(ReferralRecord).all()
+    if not all_referrals:
         return alerts
 
+    therapist_context = _build_therapist_context(db)
+
     G = nx.DiGraph()
-    by_counselor: Dict[int, List[int]] = defaultdict(list)
-    for r in referrals:
-        by_counselor[r.assistant_counselor_id].append(r.therapist_id)
-        if G.has_edge(r.assistant_counselor_id, r.therapist_id):
-            G[r.assistant_counselor_id][r.therapist_id]["weight"] += 1
-        else:
-            G.add_edge(r.assistant_counselor_id, r.therapist_id, weight=1)
+    by_counselor: Dict[int, List[ReferralRecord]] = defaultdict(list)
+    for r in all_referrals:
+        by_counselor[r.assistant_counselor_id].append(r)
+        if not r.is_policy_assigned:
+            if G.has_edge(r.assistant_counselor_id, r.therapist_id):
+                G[r.assistant_counselor_id][r.therapist_id]["weight"] += 1
+            else:
+                G.add_edge(r.assistant_counselor_id, r.therapist_id, weight=1)
 
-    for counselor_id, therapist_ids in by_counselor.items():
-        total = len(therapist_ids)
-        if total < fraud_config.min_referrals_for_analysis:
+    for counselor_id, refs in by_counselor.items():
+        finding = evaluate_counselor_referral_behavior(
+            counselor_id=counselor_id,
+            counselor_referrals=refs,
+            all_non_policy_referrals=all_referrals,
+            therapist_context=therapist_context,
+            min_sample_size=fraud_config.min_referrals_for_analysis,
+        )
+        if not finding:
             continue
-        counts = Counter(therapist_ids)
-        shares = [c / total for c in counts.values()]
-        hhi = sum(s ** 2 for s in shares)
-        top_therapist_id, top_count = counts.most_common(1)[0]
-        top_share = top_count / total
 
-        if hhi >= fraud_config.hhi_threshold and top_share >= fraud_config.top_share_threshold:
-            if not _alert_exists(db, "abnormal_referral_network", counselor_id):
-                risk_score = round(min(95.0, 50.0 + hhi * 45.0), 1)
-                alert = AnomalyAlert(
-                    alert_uid=f"ALT-{uuid.uuid4().hex[:8].upper()}",
-                    related_user_ids=[counselor_id, top_therapist_id],
-                    anomaly_category="abnormal_referral_network",
-                    risk_score=risk_score,
-                    risk_level=score_to_risk_level(risk_score),
-                    detection_method="statistical_and_graph_analysis",
-                    supporting_evidence={
-                        "total_non_policy_referrals": total,
-                        "unique_therapists_referred": len(counts),
-                        "hhi_concentration_index": round(hhi, 3),
-                        "top_therapist_id": top_therapist_id,
-                        "top_therapist_share": round(top_share, 3),
-                        "graph_edge_weight": G[counselor_id][top_therapist_id]["weight"],
-                    },
-                    explanation=(
-                        f"Assistant Counselor #{counselor_id} directed {round(top_share * 100, 1)}% "
-                        f"({top_count}/{total}) of non-policy referrals to Therapist #{top_therapist_id} "
-                        f"(HHI={round(hhi, 2)}), deviating significantly from peer distribution."
-                    ),
-                    recommended_action="Review referral justification notes and check for undisclosed personal or financial ties.",
-                    investigation_status="open",
-                )
-                db.add(alert)
-                alerts.append(alert)
+        top_tid = finding["top_therapist_id"]
+        ev = finding["evidence"]
+        if G.has_edge(counselor_id, top_tid):
+            ev["graph_edge_weight"] = G[counselor_id][top_tid]["weight"]
+
+        if not _alert_exists(db, "abnormal_referral_network", counselor_id):
+            alert = AnomalyAlert(
+                alert_uid=f"ALT-{uuid.uuid4().hex[:8].upper()}",
+                related_user_ids=[counselor_id, top_tid],
+                anomaly_category="abnormal_referral_network",
+                risk_score=finding["risk_score"],
+                risk_level=score_to_risk_level(finding["risk_score"]),
+                detection_method="context_aware_statistical_and_graph",
+                supporting_evidence=ev,
+                explanation=(
+                    f"Assistant Counselor #{counselor_id} routed {round(ev['observed_top_share'] * 100, 1)}% "
+                    f"of non-policy referrals to Therapist #{top_tid} ({ev['top_therapist_specialization']}), "
+                    f"which is {ev['excess_concentration_ratio']}x the expected specialty/capacity share "
+                    f"(peer Z-score={ev['peer_z_score']}, temporal shift={round(ev['temporal_shift_delta']*100, 1)}%)."
+                ),
+                recommended_action="Audit referral justification notes, verify client intake criteria, and check for undisclosed conflicts of interest.",
+                investigation_status="open",
+            )
+            db.add(alert)
+            alerts.append(alert)
     return alerts
 
 
+# ==============================================================================
+# SCENARIO 3: SUPERVISOR APPROVAL VELOCITY & MISSING DOCUMENTATION
+# ==============================================================================
+
 def detect_unusual_supervisor_approvals(db: Session) -> List[AnomalyAlert]:
-    """
-    Scenario 3 (Statistical Velocity + Missing Documentation Rule):
-    Detects supervisors approving an abnormally high volume of reviews in a short window,
-    especially when required supporting documentation is missing.
-    """
     alerts = []
     reviews = db.query(SupervisionReview).filter(SupervisionReview.decision == "approved").all()
     by_supervisor: Dict[int, List[SupervisionReview]] = defaultdict(list)
@@ -208,11 +382,11 @@ def detect_unusual_supervisor_approvals(db: Session) -> List[AnomalyAlert]:
     return alerts
 
 
+# ==============================================================================
+# SCENARIO 4: UNAUTHORIZED ACCESS / RBAC VIOLATIONS
+# ==============================================================================
+
 def detect_unauthorized_admin_activity(db: Session) -> List[AnomalyAlert]:
-    """
-    Scenario 4 (Security / RBAC Violation Detection):
-    Detects administrative or non-clinical accounts attempting to access/modify restricted records.
-    """
     alerts = []
     violations = db.query(AccessEvent).filter(AccessEvent.is_authorized == False).all()
     by_user: Dict[int, List[AccessEvent]] = defaultdict(list)
@@ -248,12 +422,11 @@ def detect_unauthorized_admin_activity(db: Session) -> List[AnomalyAlert]:
     return alerts
 
 
+# ==============================================================================
+# SCENARIO 5: UNSUPERVISED ML BEHAVIORAL OUTLIERS
+# ==============================================================================
+
 def detect_ml_behavioral_outliers(db: Session) -> List[AnomalyAlert]:
-    """
-    Unsupervised ML Layer (IsolationForest):
-    Computes per-therapist behavioral features (session volume, cancellation rate, avg duration)
-    to surface multi-feature outliers not caught by static thresholds alone.
-    """
     alerts = []
     sessions = db.query(SessionRecord).all()
     if len(sessions) < 10:

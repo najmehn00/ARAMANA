@@ -1,11 +1,16 @@
 from datetime import datetime, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import log_audit, require_roles
+from app.core.security import (
+    log_audit,
+    record_access_event,
+    require_roles,
+    verify_supervision_scope,
+)
 from app.models.models import (
     CorrectiveAction,
     SessionRecord,
@@ -21,7 +26,7 @@ class SubmitReviewRequest(BaseModel):
     session_id: int
     has_supporting_docs: bool = True
     decision: str  # approved, needs_revision, escalated
-    notes: str
+    notes: str = Field(..., min_length=3)
     corrective_action_text: Optional[str] = None
 
 
@@ -82,10 +87,6 @@ def list_permitted_clinical_sessions(
     current_user: User = Depends(require_roles(["clinical_supervisor", "therapist"], "clinical_records")),
     db: Session = Depends(get_db),
 ):
-    """
-    Strictly restricted to clinical roles! HR Admins and Platform Admins without clinical
-    scope are blocked and logged in access_events (demonstrating Scenario 4 & RBAC separation).
-    """
     query = db.query(SessionRecord)
     if current_user.role == "therapist":
         query = query.filter(SessionRecord.therapist_id == current_user.id)
@@ -115,15 +116,49 @@ def list_permitted_clinical_sessions(
     }
 
 
-@router.post("/reviews")
+@router.post("/reviews", status_code=status.HTTP_201_CREATED)
 def submit_supervision_review(
     payload: SubmitReviewRequest,
+    request: Request,
     current_user: User = Depends(require_roles(["clinical_supervisor"], "clinical_supervision")),
     db: Session = Depends(get_db),
 ):
+    valid_decisions = {"approved", "needs_revision", "escalated"}
+    if payload.decision not in valid_decisions:
+        raise HTTPException(status_code=400, detail=f"Decision must be one of {valid_decisions}")
+
     session = db.query(SessionRecord).filter(SessionRecord.id == payload.session_id).first()
     if not session:
-        raise HTTPException(status_code=404, detail="Session record not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session record not found")
+
+    # Enforce strict clinical supervision scope (BOLA prevention)
+    if not verify_supervision_scope(db, supervisor_id=current_user.id, supervisee_id=session.therapist_id):
+        record_access_event(
+            db,
+            current_user,
+            request,
+            resource_type=f"out_of_scope_session:{session.id}",
+            is_authorized=False,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Therapist is not assigned under your active clinical supervision.",
+        )
+
+    # Prevent duplicate review on the same session by the same supervisor
+    existing_review = (
+        db.query(SupervisionReview)
+        .filter(
+            SupervisionReview.session_id == session.id,
+            SupervisionReview.supervisor_id == current_user.id,
+        )
+        .first()
+    )
+    if existing_review:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A supervision review has already been submitted for this session.",
+        )
 
     review = SupervisionReview(
         supervisor_id=current_user.id,
@@ -152,6 +187,6 @@ def submit_supervision_review(
         "SUBMIT_SUPERVISION_REVIEW",
         "supervision_reviews",
         review.id,
-        {"decision": payload.decision, "session_id": session.id},
+        {"decision": payload.decision, "session_id": session.id, "supervisee_id": session.therapist_id},
     )
     return {"message": "Review recorded", "review_id": review.id}

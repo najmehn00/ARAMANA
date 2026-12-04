@@ -1,23 +1,28 @@
 from datetime import datetime
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import hash_password, log_audit, require_roles
+from app.core.security import (
+    hash_password,
+    log_audit,
+    record_access_event,
+    require_roles,
+    validate_role_creation_permission,
+)
 from app.models.models import AuditLog, ProfessionalProfile, SupervisionAssignment, User
 
 router = APIRouter(prefix="/api/hr", tags=["Module A: HR & Platform Administration"])
 
 
 class CreateProfessionalRequest(BaseModel):
-    email: str
-    full_name: str
-    password: str = "DemoPass123!"
-    role: str  # therapist, assistant_counselor, clinical_supervisor
-    specialization: str
-    license_number: str
+    email: EmailStr
+    full_name: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=8, max_length=128)
+    role: str
+    specialization: str = Field(..., min_length=2, max_length=120)
+    license_number: str = Field(..., min_length=3, max_length=80)
     license_expiry: datetime
     contract_type: str = "full_time"
 
@@ -53,14 +58,27 @@ def list_professionals(
     return {"count": len(result), "professionals": result}
 
 
-@router.post("/professionals")
+@router.post("/professionals", status_code=status.HTTP_201_CREATED)
 def create_professional(
     payload: CreateProfessionalRequest,
+    request: Request,
     current_user: User = Depends(require_roles(["platform_admin", "hr_admin"], "hr_profiles")),
     db: Session = Depends(get_db),
 ):
+    # 1. Enforce strict privilege-escalation prevention
+    try:
+        validate_role_creation_permission(current_user, payload.role)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            record_access_event(db, current_user, request, f"create_role:{payload.role}", is_authorized=False)
+        raise exc
+
+    # 2. Check uniqueness constraints cleanly
     if db.query(User).filter(User.email == payload.email).first():
-        raise HTTPException(status_code=400, detail="Email already registered")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email already registered")
+
+    if db.query(ProfessionalProfile).filter(ProfessionalProfile.license_number == payload.license_number).first():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="License number already registered")
 
     user = User(
         email=payload.email,
@@ -81,8 +99,15 @@ def create_professional(
     db.add(profile)
     db.commit()
 
-    log_audit(db, current_user.id, "CREATE_PROFESSIONAL", "professional_profiles", profile.id, {"role": payload.role})
-    return {"message": "Professional onboarded", "user_id": user.id}
+    log_audit(
+        db,
+        current_user.id,
+        "CREATE_PROFESSIONAL",
+        "professional_profiles",
+        profile.id,
+        {"created_user_id": user.id, "role": payload.role},
+    )
+    return {"message": "Professional onboarded", "user_id": user.id, "role": user.role}
 
 
 @router.patch("/professionals/{user_id}/status")
@@ -92,6 +117,10 @@ def update_employment_status(
     current_user: User = Depends(require_roles(["platform_admin", "hr_admin"], "hr_profiles")),
     db: Session = Depends(get_db),
 ):
+    valid_statuses = {"active", "suspended", "terminated"}
+    if payload.employment_status not in valid_statuses:
+        raise HTTPException(status_code=400, detail=f"Status must be one of {valid_statuses}")
+
     profile = db.query(ProfessionalProfile).filter(ProfessionalProfile.user_id == user_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Professional profile not found")
@@ -115,12 +144,24 @@ def update_employment_status(
     return {"user_id": user_id, "employment_status": profile.employment_status}
 
 
-@router.post("/assignments")
+@router.post("/assignments", status_code=status.HTTP_201_CREATED)
 def assign_supervisor(
     payload: AssignSupervisorRequest,
     current_user: User = Depends(require_roles(["platform_admin", "hr_admin"], "org_structure")),
     db: Session = Depends(get_db),
 ):
+    if payload.supervisor_id == payload.supervisee_id:
+        raise HTTPException(status_code=400, detail="A user cannot supervise themselves")
+
+    supervisor = db.query(User).filter(User.id == payload.supervisor_id, User.is_active == True).first()
+    supervisee = db.query(User).filter(User.id == payload.supervisee_id, User.is_active == True).first()
+
+    if not supervisor or supervisor.role != "clinical_supervisor":
+        raise HTTPException(status_code=400, detail="Target supervisor must be an active clinical_supervisor")
+
+    if not supervisee or supervisee.role not in ("therapist", "assistant_counselor"):
+        raise HTTPException(status_code=400, detail="Target supervisee must be an active therapist or assistant_counselor")
+
     existing = (
         db.query(SupervisionAssignment)
         .filter(SupervisionAssignment.supervisee_id == payload.supervisee_id, SupervisionAssignment.is_active == True)

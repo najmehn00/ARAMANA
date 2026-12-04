@@ -47,7 +47,7 @@ def seed_synthetic_data():
         ("therapist1@aramana.ai", "Dr. Omid Parsa", "therapist", "CBT", "LIC-TH-201"),
         ("therapist2@aramana.ai", "Dr. Hasti Nouri", "therapist", "Family Therapy", "LIC-TH-202"),
         ("therapist3@aramana.ai", "Dr. Kianosh Zarei", "therapist", "Trauma Specialist", "LIC-TH-203"),
-        ("therapist4@aramana.ai", "Dr. Maryam Rad", "therapist", "Anxiety & Mood", "LIC-TH-204"),
+        ("therapist4@aramana.ai", "Dr. Maryam Rad", "therapist", "Family Therapy", "LIC-TH-204"),
         ("counselor1@aramana.ai", "Arman Javadi", "assistant_counselor", "Intake & Triage", "LIC-AC-301"),
         ("counselor2@aramana.ai", "Leila Shariati", "assistant_counselor", "Intake & Triage", "LIC-AC-302"),
     ]
@@ -120,13 +120,14 @@ def seed_synthetic_data():
 
     # SCENARIO 2: Counselor 1 abnormally concentrates non-policy referrals on Therapist 2
     c1_id = users["counselor1@aramana.ai"].id
-    for i in range(9):
+    for i in range(15):
         db.add(ReferralRecord(
             assistant_counselor_id=c1_id,
             therapist_id=users["therapist2@aramana.ai"].id,
             client_pseudo_id=f"CL-REF-{i}",
             referral_reason="General intake",
             is_policy_assigned=False,
+            created_at=now - timedelta(days=i),
         ))
     db.add(ReferralRecord(
         assistant_counselor_id=c1_id,
@@ -134,9 +135,25 @@ def seed_synthetic_data():
         client_pseudo_id="CL-REF-99",
         referral_reason="General intake",
         is_policy_assigned=False,
+        created_at=now - timedelta(days=40),
     ))
-    # Legitimate specialized policy referrals by Counselor 2 (should NOT trigger alert)
+    # Balanced peer referrals by Counselor 2 + legitimate policy referrals
     c2_id = users["counselor2@aramana.ai"].id
+    peer_targets = [
+        users["therapist1@aramana.ai"].id,
+        users["therapist2@aramana.ai"].id,
+        users["therapist3@aramana.ai"].id,
+        users["therapist4@aramana.ai"].id,
+    ]
+    for i in range(16):
+        db.add(ReferralRecord(
+            assistant_counselor_id=c2_id,
+            therapist_id=peer_targets[i % 4],
+            client_pseudo_id=f"CL-PEER-{i}",
+            referral_reason="Standard triage",
+            is_policy_assigned=False,
+            created_at=now - timedelta(days=i * 2),
+        ))
     for i in range(6):
         db.add(ReferralRecord(
             assistant_counselor_id=c2_id,
